@@ -35,7 +35,7 @@ void disableCS_MMC5983(GPIO_TypeDef *port, uint16_t pin)
 	HAL_GPIO_WritePin(port, pin, GPIO_PIN_SET);
 }
 
-/* Sanity check: the handle and its pointers must be filled in before any
+/* the handle and its pointers must be filled in before any
  * SPI traffic. Prevents a crash from an uninitialised handle. */
 static bool bus_valid(const MMC5983_HW_InitTypeDef *h)
 {

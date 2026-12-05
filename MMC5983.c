@@ -35,7 +35,7 @@ void disableCS_MMC5983(GPIO_TypeDef *port, uint16_t pin)
 	HAL_GPIO_WritePin(port, pin, GPIO_PIN_SET);
 }
 
-/* the handle and its pointers must be filled in before any
+/* Sanity check: the handle and its pointers must be filled in before any
  * SPI traffic. Prevents a crash from an uninitialised handle. */
 static bool bus_valid(const MMC5983_HW_InitTypeDef *h)
 {
@@ -238,56 +238,6 @@ MMC5983_Error_TypeDef MMC5983_Init(MMC5983_HW_InitTypeDef *h, SPI_HandleTypeDef 
 	/* Clear any stale "measurement done" flags. */
 	return MMC5983_Clear_Status(h);
 }
-
-/* =====================================================================
- * Continuous mode / interrupt
- * ===================================================================== */
-
-/* Set the continuous-mode data rate (the low 3 bits of Control 2). */
-MMC5983_Error_TypeDef MMC5983_Set_Output_DataRate(MMC5983_HW_InitTypeDef *h, uint8_t odr)
-{
-	if (!bus_valid(h) || odr > MMC_ODR_1000) {
-		return MMC_PARAM_ERROR;
-	}
-	uint8_t next = (uint8_t)((h->INT_CTRL_2_Reg & ~MMC_C2_ODR_MASK) | odr);
-	return MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_2, next);
-}
-
-/* Choose how often the chip fires a periodic SET pulse, and enable that
- * feature. set_rate must be one of the MMC_SET_* values. */
-MMC5983_Error_TypeDef MMC5983_Set_Operation_Rate(MMC5983_HW_InitTypeDef *h, uint8_t set_rate)
-{
-	if (!bus_valid(h) || (set_rate & ~MMC_C2_PRD_MASK) != 0u) return MMC_PARAM_ERROR;
-	uint8_t next = (uint8_t)((h->INT_CTRL_2_Reg & ~MMC_C2_PRD_MASK) | set_rate | MMC_SET_ENABLE);
-	return MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_2, next);
-}
-
-/* Set the data rate first, then call this to start continuous mode. */
-MMC5983_Error_TypeDef MMC5983_Set_Continuous_Measurement(MMC5983_HW_InitTypeDef *h)
-{
-	if (!bus_valid(h)) return MMC_PARAM_ERROR;
-	/* Refuse if no data rate has been chosen: the mode would do nothing. */
-	if ((h->INT_CTRL_2_Reg & MMC_C2_ODR_MASK) == 0u) return MMC_STATE_ERROR;
-	return MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_2,
-	                                    (uint8_t)(h->INT_CTRL_2_Reg | MMC_MEASUREMODE));
-}
-
-/* Leave continuous mode (clear the enable bit). */
-MMC5983_Error_TypeDef MMC5983_Stop_Continuous_Measurement(MMC5983_HW_InitTypeDef *h)
-{
-	if (!bus_valid(h)) return MMC_PARAM_ERROR;
-	return MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_2,
-	                                    (uint8_t)(h->INT_CTRL_2_Reg & ~MMC_MEASUREMODE));
-}
-
-/* Make the INT pin go high whenever a measurement finishes. */
-MMC5983_Error_TypeDef MMC5983_Set_Interrupt_Measurement(MMC5983_HW_InitTypeDef *h)
-{
-	if (!bus_valid(h)) return MMC_PARAM_ERROR;
-	return MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_0,
-	                                    (uint8_t)(h->INT_CTRL_0_Reg | MMC_INT_DATA_READY));
-}
-
 /* =====================================================================
  * Status
  * ===================================================================== */
@@ -369,80 +319,6 @@ MMC5983_Error_TypeDef MMC5983_Measure(MMC5983_HW_InitTypeDef *h, MMC5983_Data_Ty
 	return MMC5983_Data_Read(h, d);
 }
 
-/* Fire one SET (set == true) or RESET pulse through the on-chip coil. This
- * re-magnetises the sensing element in a known direction. */
-MMC5983_Error_TypeDef MMC5983_Set_Reset_Pulse(MMC5983_HW_InitTypeDef *h, bool set)
-{
-	if (!bus_valid(h)) return MMC_PARAM_ERROR;
-	if (continuous(h)) return MMC_STATE_ERROR;
-	MMC5983_Error_TypeDef err = MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_0, (uint8_t)(h->INT_CTRL_0_Reg |
-	                                            (set ? MMC_C0_SET : MMC_C0_RESET)));
-	if (err == MMC_NO_ERROR) {
-		HAL_Delay(1);   /* coil recharge, >= 500 us before the next measurement */
-	}
-	return err;
-}
-
-/* Offset-free measurement. A SET or RESET pulse reverses the magnetisation of
- * the sensing element, which flips the sign of the sensor's response to an
- * external field, while the sensor's own offset stays the same. So:
- *   reading after SET   =  field + offset
- *   reading after RESET = -field + offset
- * and (SET - RESET) / 2 leaves only the field; the offset cancels. */
-MMC5983_Error_TypeDef MMC5983_Measure_SetReset(MMC5983_HW_InitTypeDef *h, MMC5983_Field_TypeDef *f)
-{
-	MMC5983_Data_TypeDef a, b;   /* a = after SET, b = after RESET */
-	MMC5983_Error_TypeDef err, restore;
-	float cx, cy, cz;
-
-	if (!bus_valid(h) || !f) return MMC_PARAM_ERROR;
-	if (continuous(h)) return MMC_STATE_ERROR;
-	const uint8_t saved = h->INT_CTRL_0_Reg;   /* remember settings to restore later */
-	/* Auto SET/RESET must be off, since we do the pulses by hand. */
-	err = MMC5983_Disable_Auto_Set_Reset(h);
-	if (err == MMC_NO_ERROR) err = MMC5983_Set_Reset_Pulse(h, true);    /* SET */
-	if (err == MMC_NO_ERROR) err = MMC5983_Measure(h, &a);              /* measure */
-	if (err == MMC_NO_ERROR) err = MMC5983_Set_Reset_Pulse(h, false);   /* RESET */
-	if (err == MMC_NO_ERROR) err = MMC5983_Measure(h, &b);              /* measure */
-
-	/* End in SET polarity and restore the previous persistent CTRL0 bits,
-	 * including Auto_SR_en, even after a failed acquisition. */
-	restore = MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_0, saved | MMC_C0_SET);
-	if (restore != MMC_NO_ERROR) return restore;
-	HAL_Delay(1);
-	if (err != MMC_NO_ERROR) return err;
-
-	/* field = (after_SET - after_RESET) / 2, the offset term cancels */
-	cx = ((float)((int32_t)a.x - (int32_t)b.x)) * 0.5f;
-	cy = ((float)((int32_t)a.y - (int32_t)b.y)) * 0.5f;
-	cz = ((float)((int32_t)a.z - (int32_t)b.z)) * 0.5f;
-
-	/* Convert counts to gauss and compute the vector length. */
-	f->x = cx / MMC_COUNTS_PER_GAUSS;
-	f->y = cy / MMC_COUNTS_PER_GAUSS;
-	f->z = cz / MMC_COUNTS_PER_GAUSS;
-	f->norm = sqrtf(f->x * f->x + f->y * f->y + f->z * f->z);
-	return MMC_NO_ERROR;
-}
-
-/* Measure the chip temperature in degrees Celsius. */
-MMC5983_Error_TypeDef MMC5983_Temp_Read(MMC5983_HW_InitTypeDef *h, float *deg_c)
-{
-	uint8_t raw = 0;
-	MMC5983_Error_TypeDef err;
-
-	if (!bus_valid(h) || !deg_c) return MMC_PARAM_ERROR;
-	/* Trigger a temperature conversion and wait for its done flag. */
-	err = trigger_and_wait(h, MMC_C0_TM_T, MMC_STATUS_MEAS_T_DONE);
-	if (err != MMC_NO_ERROR) return err;
-
-	err = MMC5983_SingleRegister_Read(h, MMC_DATAT, &raw);
-	if (err != MMC_NO_ERROR) return err;
-
-	*deg_c = -75.0f + 0.8f * (float)raw;   /* -75 C at code 0, 0.8 C/LSB */
-	return MMC_NO_ERROR;
-}
-
 /* The 18-bit value is unsigned. Convert to a wide signed type BEFORE subtracting
  * the zero point, otherwise readings below zero underflow into huge positives. */
 void MMC5983_Raw_To_Field(const MMC5983_Data_TypeDef *d, MMC5983_Field_TypeDef *f)
@@ -475,65 +351,3 @@ bool MMC5983_Is_Saturated(const MMC5983_Data_TypeDef *d)
 	return false;
 }
 
-/* =====================================================================
- * Self-test
- * ===================================================================== */
-
-/* Applies the on-chip test field in + and - direction and checks that the output
- * moves in opposite directions by at least MMC_SELFTEST_MIN_COUNTS. Keep the
- * sensor away from changing external fields while this runs. */
-MMC5983_Error_TypeDef MMC5983_Self_Test(MMC5983_HW_InitTypeDef *h)
-{
-	MMC5983_Data_TypeDef base, p, m;   /* baseline, +test field, -test field */
-	MMC5983_Error_TypeDef err, restore;
-	int32_t dp[3], dm[3];              /* change per axis for +/- test field */
-	int i, big = 0;                    /* big = axis with the largest response */
-
-	if (!bus_valid(h)) return MMC_PARAM_ERROR;
-	if (continuous(h)) return MMC_STATE_ERROR;
-	const uint8_t saved = h->INT_CTRL_3_Reg;   /* to restore when finished */
-	/* Same as saved, but with both test coils off. */
-	const uint8_t neutral = (uint8_t)(saved & ~(MMC_C3_ST_ENP | MMC_C3_ST_ENM));
-
-	/* Sequence: baseline, positive coil, negative coil. Each step runs only
-	 * if the previous one succeeded. */
-	err = MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_3, neutral);
-	if (err == MMC_NO_ERROR) err = MMC5983_Measure(h, &base);
-	if (err == MMC_NO_ERROR)
-		err = MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_3, neutral | MMC_C3_ST_ENP);
-	if (err == MMC_NO_ERROR) err = MMC5983_Measure(h, &p);
-	if (err == MMC_NO_ERROR)
-		err = MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_3, neutral | MMC_C3_ST_ENM);
-	if (err == MMC_NO_ERROR) err = MMC5983_Measure(h, &m);
-
-	/* Always switch the test coils back to their previous state. */
-	restore = MMC5983_SingleRegister_Write(h, MMC_INTERNAL_CONTROL_3, saved);
-	if (restore != MMC_NO_ERROR) return restore;
-	if (err != MMC_NO_ERROR) return err;
-
-	/* How far each axis moved compared with the baseline. */
-	dp[0] = (int32_t)p.x - (int32_t)base.x;  dm[0] = (int32_t)m.x - (int32_t)base.x;
-	dp[1] = (int32_t)p.y - (int32_t)base.y;  dm[1] = (int32_t)m.y - (int32_t)base.y;
-	dp[2] = (int32_t)p.z - (int32_t)base.z;  dm[2] = (int32_t)m.z - (int32_t)base.z;
-
-	/* Axis with the largest response to the + field */
-	for (i = 1; i < 3; i++) {
-		int32_t a = dp[i] < 0 ? -dp[i] : dp[i];
-		int32_t b = dp[big] < 0 ? -dp[big] : dp[big];
-		if (a > b) big = i;
-	}
-
-	{
-		int32_t ap = dp[big] < 0 ? -dp[big] : dp[big];   /* |response to +| */
-		int32_t am = dm[big] < 0 ? -dm[big] : dm[big];   /* |response to -| */
-
-		/* Both responses must be large enough to be a real signal. */
-		if (ap < MMC_SELFTEST_MIN_COUNTS || am < MMC_SELFTEST_MIN_COUNTS) {
-			return MMC_SELFTEST_ERROR;
-		}
-		if ((dp[big] > 0) == (dm[big] > 0)) {   /* must move in opposite directions */
-			return MMC_SELFTEST_ERROR;
-		}
-	}
-	return MMC_NO_ERROR;   /* sensor responded correctly to a known field */
-}
